@@ -513,6 +513,196 @@ teardown() {
   assert_success
 }
 
+# Stubs every docker call up to and including `compose run`, which must take
+# the given arguments between `--name …` and the service.
+expect_run_args() {
+  stub docker \
+    "compose --help : printf '  --progress plain\n'" \
+    "compose pull --help : printf '  --include-deps\n'" \
+    "compose up --help : printf '  --pull\n'" \
+    "compose run --help : printf '  --pull\n'" \
+    "compose --progress=plain -p docker-compose-run-buildkite-plugin-test-job-id pull --include-deps test-service : true" \
+    "compose --progress=plain -p docker-compose-run-buildkite-plugin-test-job-id up --detach --pull never --scale test-service=0 test-service : true" \
+    "compose --progress=plain -p docker-compose-run-buildkite-plugin-test-job-id run --pull never --name docker-compose-run-buildkite-plugin-test-job-id $* test-service : true"
+}
+
+expect_any_run_args() {
+  stub docker \
+    "compose --help : printf '  --progress plain\n'" \
+    "compose pull --help : printf '  --include-deps\n'" \
+    "compose up --help : printf '  --pull\n'" \
+    "compose run --help : printf '  --pull\n'" \
+    "compose --progress=plain -p docker-compose-run-buildkite-plugin-test-job-id pull --include-deps test-service : true" \
+    "compose --progress=plain -p docker-compose-run-buildkite-plugin-test-job-id up --detach --pull never --scale test-service=0 test-service : true" \
+    ":: true"
+}
+
+# The Buildkite agent sets these on real jobs; clear them so a test run under
+# Buildkite sees only what each test sets.
+unset_agent_environment() {
+  unset BUILDKITE_COMMAND
+  unset BUILDKITE_AGENT_BINARY_PATH BUILDKITE_AGENT_ENDPOINT
+  unset BUILDKITE_AGENT_JOB_API_SOCKET BUILDKITE_AGENT_JOB_API_TOKEN
+  local key
+  while read -r key; do
+    if [[ "$key" == BUILDKITE_REQUEST_HEADER_* ]]; then
+      unset "$key"
+    fi
+  done < <(compgen -e)
+}
+
+# Writes a stand-in agent binary to $1.
+make_fake_agent() {
+  mkdir -p "$(dirname "$1")"
+  printf '#!/bin/sh\n' > "$1"
+  chmod +x "$1"
+}
+
+# Docker only mounts the Job API socket when it is one, and bash can't make one.
+make_socket() {
+  perl -MIO::Socket::UNIX -e 'IO::Socket::UNIX->new(Type => SOCK_STREAM(), Local => $ARGV[0], Listen => 1) or die "$!\n"' "$1"
+}
+
+AGENT_ENV="-e BUILDKITE_JOB_ID -e BUILDKITE_BUILD_ID -e BUILDKITE_AGENT_ACCESS_TOKEN"
+
+@test "propagate-buildkite-agent mounts the binary from BUILDKITE_AGENT_BINARY_PATH and passes the ids and token" {
+  unset_agent_environment
+  export BUILDKITE_PLUGIN_DOCKER_COMPOSE_RUN_PROPAGATE_BUILDKITE_AGENT="true"
+  make_fake_agent "${BATS_TEST_TMPDIR}/agent/buildkite-agent"
+  export BUILDKITE_AGENT_BINARY_PATH="${BATS_TEST_TMPDIR}/agent/buildkite-agent"
+
+  expect_run_args "-v ${BATS_TEST_TMPDIR}/agent/buildkite-agent:/usr/bin/buildkite-agent:ro ${AGENT_ENV}"
+
+  run "$PLUGIN_PATH/hooks/command"
+
+  assert_success
+}
+
+@test "propagate-buildkite-agent resolves a relative BUILDKITE_AGENT_BINARY_PATH against the working directory" {
+  unset_agent_environment
+  export BUILDKITE_PLUGIN_DOCKER_COMPOSE_RUN_PROPAGATE_BUILDKITE_AGENT="true"
+  local hook
+  hook="$(cd "$(dirname "$PLUGIN_PATH/hooks/command")" && pwd)/$(basename "$PLUGIN_PATH/hooks/command")"
+  make_fake_agent "${BATS_TEST_TMPDIR}/agent/buildkite-agent"
+  cd "${BATS_TEST_TMPDIR}"
+  export BUILDKITE_AGENT_BINARY_PATH="./agent/buildkite-agent"
+
+  expect_run_args "-v ${BATS_TEST_TMPDIR}/agent/buildkite-agent:/usr/bin/buildkite-agent:ro ${AGENT_ENV}"
+
+  run "$hook"
+
+  assert_success
+}
+
+@test "propagate-buildkite-agent finds the binary on PATH" {
+  unset_agent_environment
+  export BUILDKITE_PLUGIN_DOCKER_COMPOSE_RUN_PROPAGATE_BUILDKITE_AGENT="true"
+  make_fake_agent "${BATS_TEST_TMPDIR}/agent-bin/buildkite-agent"
+  export PATH="${BATS_TEST_TMPDIR}/agent-bin:${PATH}"
+
+  expect_run_args "-v ${BATS_TEST_TMPDIR}/agent-bin/buildkite-agent:/usr/bin/buildkite-agent:ro ${AGENT_ENV}"
+
+  run "$PLUGIN_PATH/hooks/command"
+
+  assert_success
+}
+
+@test "propagate-buildkite-agent warns, and still passes the ids and token, when the binary isn't on PATH" {
+  unset_agent_environment
+  export BUILDKITE_PLUGIN_DOCKER_COMPOSE_RUN_PROPAGATE_BUILDKITE_AGENT="true"
+  # Drop any PATH entry that holds a real buildkite-agent, keeping the rest
+  # (the docker stub, and the bash the hook runs under).
+  if [[ -x "$(dirname "$(command -v bash)")/buildkite-agent" ]]; then
+    skip "buildkite-agent shares a directory with bash, which the hook needs"
+  fi
+  local dir path=""
+  while read -r -d ':' dir; do
+    [[ -x "${dir}/buildkite-agent" ]] || path+="${dir}:"
+  done <<< "${PATH}:"
+  export PATH="${path%:}"
+
+  expect_run_args "${AGENT_ENV}"
+
+  run "$PLUGIN_PATH/hooks/command"
+
+  assert_success
+  assert_output --partial "Failed to find a buildkite-agent binary to mount into the container"
+}
+
+@test "propagate-buildkite-agent doesn't mount a BUILDKITE_AGENT_BINARY_PATH that doesn't exist" {
+  unset_agent_environment
+  export BUILDKITE_PLUGIN_DOCKER_COMPOSE_RUN_PROPAGATE_BUILDKITE_AGENT="true"
+  export BUILDKITE_AGENT_BINARY_PATH="${BATS_TEST_TMPDIR}/missing/buildkite-agent"
+
+  expect_run_args "${AGENT_ENV}"
+
+  run "$PLUGIN_PATH/hooks/command"
+
+  assert_success
+  assert_output --partial "Failed to find a buildkite-agent binary to mount into the container at ${BATS_TEST_TMPDIR}/missing/buildkite-agent"
+}
+
+@test "propagate-buildkite-agent forwards the Agent API endpoint and request headers" {
+  unset_agent_environment
+  export BUILDKITE_PLUGIN_DOCKER_COMPOSE_RUN_PROPAGATE_BUILDKITE_AGENT="true"
+  export BUILDKITE_AGENT_ENDPOINT="https://agent.example.com/v3"
+  export BUILDKITE_REQUEST_HEADER_X_SHARD="shard-1"
+
+  expect_any_run_args
+
+  run bash -c "$PLUGIN_PATH/hooks/command 2>&1"
+
+  assert_success
+  assert_output --partial "BUILDKITE_AGENT_ACCESS_TOKEN -e BUILDKITE_AGENT_ENDPOINT"
+  assert_output --partial "BUILDKITE_REQUEST_HEADER_X_SHARD"
+}
+
+@test "propagate-buildkite-agent mounts the Job API socket and passes its token" {
+  unset_agent_environment
+  export BUILDKITE_PLUGIN_DOCKER_COMPOSE_RUN_PROPAGATE_BUILDKITE_AGENT="true"
+  make_fake_agent "${BATS_TEST_TMPDIR}/agent/buildkite-agent"
+  export BUILDKITE_AGENT_BINARY_PATH="${BATS_TEST_TMPDIR}/agent/buildkite-agent"
+  make_socket "${BATS_TEST_TMPDIR}/job-api.sock"
+  export BUILDKITE_AGENT_JOB_API_SOCKET="${BATS_TEST_TMPDIR}/job-api.sock"
+  export BUILDKITE_AGENT_JOB_API_TOKEN="job-api-token"
+
+  expect_run_args "-v ${BATS_TEST_TMPDIR}/agent/buildkite-agent:/usr/bin/buildkite-agent:ro ${AGENT_ENV} -e BUILDKITE_AGENT_JOB_API_SOCKET -e BUILDKITE_AGENT_JOB_API_TOKEN -v ${BATS_TEST_TMPDIR}/job-api.sock:${BATS_TEST_TMPDIR}/job-api.sock"
+
+  run "$PLUGIN_PATH/hooks/command"
+
+  assert_success
+}
+
+@test "propagate-buildkite-agent doesn't mount a Job API socket that isn't there" {
+  unset_agent_environment
+  export BUILDKITE_PLUGIN_DOCKER_COMPOSE_RUN_PROPAGATE_BUILDKITE_AGENT="true"
+  make_fake_agent "${BATS_TEST_TMPDIR}/agent/buildkite-agent"
+  export BUILDKITE_AGENT_BINARY_PATH="${BATS_TEST_TMPDIR}/agent/buildkite-agent"
+  export BUILDKITE_AGENT_JOB_API_SOCKET="${BATS_TEST_TMPDIR}/missing.sock"
+  export BUILDKITE_AGENT_JOB_API_TOKEN="job-api-token"
+
+  expect_run_args "-v ${BATS_TEST_TMPDIR}/agent/buildkite-agent:/usr/bin/buildkite-agent:ro ${AGENT_ENV}"
+
+  run "$PLUGIN_PATH/hooks/command"
+
+  assert_success
+}
+
+@test "the agent and Job API socket stay out of the container without propagate-buildkite-agent" {
+  unset_agent_environment
+  make_fake_agent "${BATS_TEST_TMPDIR}/agent/buildkite-agent"
+  export BUILDKITE_AGENT_BINARY_PATH="${BATS_TEST_TMPDIR}/agent/buildkite-agent"
+  make_socket "${BATS_TEST_TMPDIR}/job-api.sock"
+  export BUILDKITE_AGENT_JOB_API_SOCKET="${BATS_TEST_TMPDIR}/job-api.sock"
+  export BUILDKITE_AGENT_JOB_API_TOKEN="job-api-token"
+
+  expect_run_args ""
+
+  run "$PLUGIN_PATH/hooks/command"
+
+  assert_success
+}
+
 @test "propagate-buildkite-environment adds CI and BUILDKITE_* vars" {
   unset BUILDKITE_PLUGIN_DOCKER_COMPOSE_RUN_COMMAND
   unset BUILDKITE_PLUGIN_DOCKER_COMPOSE_RUN_COMMAND_0
