@@ -26,6 +26,7 @@ Options not defined in the Compose spec follow either the Docker CLI's naming or
 | `copy-out` | `BUILDKITE_PLUGIN_DOCKER_COMPOSE_RUN_COPY_OUT` | Copy paths out of the run container when the command exits, as `<from>:<to>`. A directory's contents go into `to`, an existing `to` is merged into, and a missing `from` is skipped |
 | `propagate-aws` | `BUILDKITE_PLUGIN_DOCKER_COMPOSE_RUN_PROPAGATE_AWS` | Propagate AWS credential and region env vars |
 | `propagate-buildkite-environment` | `BUILDKITE_PLUGIN_DOCKER_COMPOSE_RUN_PROPAGATE_BUILDKITE_ENVIRONMENT` | Propagate `CI`, `BUILDKITE` and `BUILDKITE_*` |
+| `propagate-buildkite-agent` | `BUILDKITE_PLUGIN_DOCKER_COMPOSE_RUN_PROPAGATE_BUILDKITE_AGENT` | Mount the `buildkite-agent` binary and propagate what it needs. Named for the docker-run plugin's option rather than the official `docker-compose` plugin's `mount-buildkite-agent`, to sit with `propagate-aws` |
 
 `copy-out` has no counterpart in either. `docker cp` copies in both directions, so the option is named for the one it does, and its `<from>:<to>` entries put the source first as `volumes` does.
 
